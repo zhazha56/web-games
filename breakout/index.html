@@ -1,0 +1,618 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>打砖块 Breakout</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #0b0f1a;
+    overflow: hidden;
+    touch-action: none;               /* 禁止浏览器手势滚动/缩放 */
+    -webkit-user-select: none; user-select: none;
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  #wrap {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+  }
+  canvas { display: block; box-shadow: 0 0 40px rgba(80,140,255,.25); border-radius: 8px; }
+  #overlay {
+    position: fixed; inset: 0;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: rgba(5, 8, 18, .78);
+    color: #eaf2ff; text-align: center;
+    backdrop-filter: blur(4px);
+    padding: 0 20px; box-sizing: border-box;
+  }
+  #overlay h1 { font-size: clamp(28px, 7vw, 52px); margin: 0 0 12px; letter-spacing: 4px; }
+  #overlay p  { font-size: clamp(14px, 3.5vw, 20px); margin: 6px 0; color: #9fb4d8; line-height: 1.6; max-width: 100%; }
+  #overlay button {
+    margin-top: 22px; padding: 14px 44px;
+    font-size: clamp(16px, 4vw, 22px); font-weight: 700;
+    color: #fff; background: linear-gradient(135deg, #3b82f6, #8b5cf6);
+    border: none; border-radius: 999px; cursor: pointer;
+    box-shadow: 0 6px 20px rgba(90,110,255,.45);
+  }
+  #overlay button:active { transform: scale(.96); }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game"></canvas></div>
+
+<div id="overlay">
+  <h1 id="ovTitle">打砖块</h1>
+  <p id="ovMsg">电脑：移动鼠标控制挡板　手机：手指左右滑动<br>击碎砖块有几率掉落道具：加长 / 变短 / 加速 / 多球 / 防坠落护盾<br>道具随关卡逐步解锁，共 8 关</p>
+  <button id="ovBtn">开始游戏</button>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const overlay = document.getElementById('overlay');
+  const ovTitle = document.getElementById('ovTitle');
+  const ovMsg = document.getElementById('ovMsg');
+  const ovBtn = document.getElementById('ovBtn');
+
+  // ---------- 逻辑坐标系：所有游戏逻辑在固定 480x720 空间里计算，渲染时等比缩放 ----------
+  const W = 480, H = 720;
+  let scale = 1, dpr = 1;
+
+  function resize() {
+    dpr = window.devicePixelRatio || 1;
+    const pad = 8;
+    const availW = window.innerWidth - pad * 2;
+    const availH = window.innerHeight - pad * 2;
+    // 保持 2:3 比例，取能放下的最大尺寸（竖屏优先，横屏也不溢出）
+    let cssW = availW, cssH = availW * H / W;
+    if (cssH > availH) { cssH = availH; cssW = availH * W / H; }
+    canvas.style.width = cssW + 'px';
+    canvas.style.height = cssH + 'px';
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+    scale = (cssW / W) * dpr;
+  }
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', () => setTimeout(resize, 100));
+  resize();
+
+  // ---------- 游戏状态 ----------
+  const BRICK_COLORS = ['#ef4444','#f97316','#eab308','#22c55e','#3b82f6','#a855f7'];
+  const MAX_LEVEL = 8;
+  let paddle, balls, bricks, score, lives, level, state; // state: ready | play | over | win
+  let particles = [], drops = [], toasts = [];
+  let effects = {};          // 道具效果：{ extend: 过期帧, shrink: 过期帧, speed: 过期帧 }
+  let shieldUntil = 0;       // 防坠落护盾的过期帧
+  let frame = 0;             // 时间计数器（以 60Hz 的一帧为单位，按实际经过时间累加），用于道具计时
+  let dt = 1;                // 本帧相对 60Hz 基准的时间步长
+  let lastTime = null;       // 上一帧的时间戳
+
+  // ---------- 道具定义（随关卡逐步解锁） ----------
+  const POWERUPS = {
+    expand:  { icon: '长', color: '#22c55e', name: '挡板加长' },
+    shrink:  { icon: '短', color: '#ef4444', name: '挡板变短（小心！）' },
+    speed:   { icon: '速', color: '#3b82f6', name: '挡板移动加速' },
+    multi:   { icon: '多', color: '#a855f7', name: '多球齐发！' },
+    shield:  { icon: '盾', color: '#22d3ee', name: '防坠落护盾' },
+  };
+  // 每关可用的道具池
+  const POOLS = {
+    1: ['expand', 'shrink'],
+    2: ['expand', 'shrink', 'speed'],
+    3: ['expand', 'shrink', 'speed', 'multi'],
+  };
+  const unlockName = { 2: '挡板加速', 3: '多球', 4: '防坠落护盾' };
+
+  function poolFor(lv) { return POOLS[lv] || Object.keys(POWERUPS); }
+  function dropChance() { return Math.min(0.12 + level * 0.01, 0.2); }
+
+  // ---------- 关卡布局：砖块逐关增多，第 5 关起出现需击打两次的硬砖 ----------
+  const PATTERNS = {
+    pyramid: (r, c, rows) => r <= c && r + c <= rows - 2,
+    checker: (r, c) => (r + c) % 2 === 0,
+    frame:   (r, c, rows, cols) => r === 0 || r === rows - 1 || c === 0 || c === cols - 1,
+    zigzag:  (r, c) => (c + (r % 2) * 3) % 4 !== 3,
+    diamond: (r, c, rows) => Math.abs(c - 3.5) <= 1 + (rows / 2 - Math.abs(r - (rows - 1) / 2)),
+  };
+
+  // 各关使用的砖块图案（第 1 关为完整矩形，之后依次变换图案）
+  const LEVEL_PATTERNS = {
+    2: 'checker',
+    3: 'diamond',
+    4: 'zigzag',
+    5: 'frame',
+    6: 'pyramid',
+    7: 'diamond',
+    8: 'checker',
+  };
+
+  function buildBricks() {
+    bricks = [];
+    const rows = Math.min(3 + level, 9);            // 砖块行数逐关增加
+    const cols = level >= 6 ? 9 : 8;                // 第 6 关起更宽
+    const gap = 5, top = 90, side = 14;
+    const bw = (W - side * 2 - gap * (cols - 1)) / cols;
+    const bh = 20;
+    const pattern = PATTERNS[LEVEL_PATTERNS[level]] || null;
+    const strongRow = level >= 5 ? 0 : -1;          // 硬砖行（需两次击打）
+
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        if (pattern && !pattern(r, c, rows, cols)) continue;
+        // 第 2~4 关中间留通道
+        if (level >= 2 && level <= 4 && r === Math.floor(rows / 2) &&
+            (c === Math.floor(cols / 2) - 1 || c === Math.floor(cols / 2))) continue;
+        bricks.push({
+          x: side + c * (bw + gap), y: top + r * (bh + gap),
+          w: bw, h: bh,
+          color: BRICK_COLORS[r % BRICK_COLORS.length],
+          hp: (r === strongRow || (level >= 7 && r < 2)) ? 2 : 1,
+          alive: true
+        });
+      }
+    }
+  }
+
+  function resetBall() {
+    balls = [{ x: W / 2, y: H - 110, r: 8, vx: 0, vy: 0, stuck: true }];
+    drops = [];
+    effects = {};
+    applyEffectStats();
+  }
+
+  function baseSpeed() { return 4 + level * 0.35; }  // 初速放缓，每关递增温和
+
+  function newGame() {
+    paddle = { x: W / 2 - 45, y: H - 30, w: 90, h: 14, speed: 9 };
+    score = 0; lives = 3; level = 1;
+    shieldUntil = 0; toasts = [];
+    buildBricks(); resetBall(); state = 'ready';
+    showLevelIntro();
+  }
+
+  function launch() {
+    let launched = false;
+    for (const ball of balls) {
+      if (ball.stuck) {
+        ball.stuck = false;
+        const angle = (-Math.PI / 2) + (Math.random() * 0.8 - 0.4);
+        const speed = baseSpeed();
+        ball.vx = Math.cos(angle) * speed;
+        ball.vy = Math.sin(angle) * speed;
+        launched = true;
+      }
+    }
+    if (launched) state = 'play';
+  }
+
+  function nextLevel() {
+    level++;
+    effects = {};
+    applyEffectStats();
+    buildBricks(); resetBall(); state = 'ready';
+    showLevelIntro();
+  }
+
+  function showLevelIntro() {
+    if (level > 1) {
+      const t = `第 ${level} 关`;
+      const u = unlockName[level];
+      toast(u ? `${t} · 新道具解锁：${u}！` : t, '#93c5fd');
+    }
+  }
+
+  function toast(text, color) {
+    toasts.push({ text, color: color || '#eaf2ff', life: 150 });
+  }
+
+  // ---------- 道具系统 ----------
+  // 根据当前生效的道具重新计算挡板宽度 / 键盘速度（以中心对齐伸缩）
+  function applyEffectStats() {
+    const oldCenter = paddle ? paddle.x + paddle.w / 2 : W / 2;
+    let w = 90;
+    if (effects.extend > frame) w = 150;
+    if (effects.shrink > frame) w = 60;
+    paddle.w = w;
+    paddle.x = Math.max(0, Math.min(W - w, oldCenter - w / 2));
+    paddle.speed = (effects.speed > frame) ? 15 : 9;
+  }
+
+  function spawnDrop(x, y) {
+    const pool = poolFor(level);
+    drops.push({
+      x, y, vy: 2.2, r: 12,
+      type: pool[Math.floor(Math.random() * pool.length)]
+    });
+  }
+
+  function applyPowerup(type, x, y) {
+    const def = POWERUPS[type];
+    toast(`${def.icon} ${def.name}`, def.color);
+    if (type === 'multi') { splitBalls(x, y); return; }
+    if (type === 'shield') {
+      shieldUntil = frame + 10 * 60;   // 护盾持续 10 秒
+      return;
+    }
+    effects[type] = frame + (type === 'speed' ? 9 * 60 : 12 * 60);
+    applyEffectStats();
+  }
+
+  // 多球：在指定位置生成两颗新球
+  function splitBalls(x, y) {
+    const src = balls.find(b => !b.stuck) || balls[0];
+    for (const ang of [-0.45, 0.45]) {
+      const base = Math.atan2(src.vy || -1, src.vx || 0.5);
+      const a = base + ang;
+      const s = baseSpeed() * 1.05;
+      balls.push({ x, y: Math.min(y, H - 60), r: 8, vx: Math.cos(a) * s, vy: Math.sin(a) * s, stuck: false });
+    }
+  }
+
+  function updateDrops() {
+    for (let i = drops.length - 1; i >= 0; i--) {
+      const d = drops[i];
+      d.y += d.vy * dt;
+      // 被挡板接住
+      if (d.y + d.r >= paddle.y && d.y - d.r <= paddle.y + paddle.h + 8 &&
+          d.x >= paddle.x - d.r && d.x <= paddle.x + paddle.w + d.r) {
+        applyPowerup(d.type, d.x, paddle.y);
+        drops.splice(i, 1);
+        continue;
+      }
+      if (d.y - d.r > H) drops.splice(i, 1);
+    }
+  }
+
+  // ---------- 输入：鼠标 + 触摸 + 键盘 ----------
+  function movePaddleTo(logicalX) {
+    paddle.x = Math.max(0, Math.min(W - paddle.w, logicalX - paddle.w / 2));
+  }
+
+  canvas.addEventListener('mousemove', e => {
+    const rect = canvas.getBoundingClientRect();
+    movePaddleTo((e.clientX - rect.left) / rect.width * W);
+  });
+
+  canvas.addEventListener('touchstart', e => {
+    e.preventDefault();
+    if (state === 'ready') launch();
+    handleTouch(e);
+  }, { passive: false });
+  canvas.addEventListener('touchmove', e => {
+    e.preventDefault();
+    handleTouch(e);
+  }, { passive: false });
+
+  function handleTouch(e) {
+    const rect = canvas.getBoundingClientRect();
+    const t = e.touches[0];
+    movePaddleTo((t.clientX - rect.left) / rect.width * W);
+  }
+
+  let keys = {};
+  window.addEventListener('keydown', e => {
+    keys[e.key] = true;
+    if (e.key === ' ') launch();
+  });
+  window.addEventListener('keyup', e => { keys[e.key] = false; });
+
+  canvas.addEventListener('click', () => { if (state === 'ready') launch(); });
+
+  // ---------- 更新逻辑 ----------
+  function update() {
+    const prevFrame = frame;
+    frame += dt;
+    // 道具过期后恢复挡板（时间连续累加，用“跨过过期时刻”判断）
+    if ((effects.extend > prevFrame && effects.extend <= frame) ||
+        (effects.shrink > prevFrame && effects.shrink <= frame) ||
+        (effects.speed  > prevFrame && effects.speed  <= frame)) applyEffectStats();
+
+    if (state !== 'play' && !(state === 'ready' && balls.some(b => b.stuck))) return;
+
+    // 键盘控制
+    if (keys['ArrowLeft'] || keys['a']) paddle.x = Math.max(0, paddle.x - paddle.speed * dt);
+    if (keys['ArrowRight'] || keys['d']) paddle.x = Math.min(W - paddle.w, paddle.x + paddle.speed * dt);
+
+    // 待发射的球跟随挡板
+    for (const ball of balls) {
+      if (ball.stuck) { ball.x = paddle.x + paddle.w / 2; ball.y = paddle.y - ball.r - 2; }
+    }
+    if (state !== 'play') return;
+
+    updateDrops();
+
+    const shieldOn = frame < shieldUntil;
+
+    for (let bi = balls.length - 1; bi >= 0; bi--) {
+      const ball = balls[bi];
+      ball.x += ball.vx * dt;
+      ball.y += ball.vy * dt;
+
+      // 墙壁
+      if (ball.x - ball.r < 0) { ball.x = ball.r; ball.vx *= -1; }
+      if (ball.x + ball.r > W) { ball.x = W - ball.r; ball.vx *= -1; }
+      if (ball.y - ball.r < 0) { ball.y = ball.r; ball.vy *= -1; }
+
+      // 防坠落护盾：底部一条能量带把球弹回去
+      if (shieldOn && ball.vy > 0 && ball.y + ball.r >= H - 12 && ball.y < H) {
+        ball.y = H - 12 - ball.r;
+        ball.vy = -Math.abs(ball.vy);
+        spawnParticles(ball.x, H - 8, '#22d3ee');
+      }
+
+      // 掉落出界
+      if (ball.y - ball.r > H) {
+        balls.splice(bi, 1);
+        continue;
+      }
+
+      // 挡板碰撞
+      if (ball.vy > 0 &&
+          ball.y + ball.r >= paddle.y && ball.y + ball.r <= paddle.y + paddle.h + 10 &&
+          ball.x >= paddle.x - ball.r && ball.x <= paddle.x + paddle.w + ball.r) {
+        const hit = (ball.x - (paddle.x + paddle.w / 2)) / (paddle.w / 2); // -1 ~ 1
+        const speed = Math.hypot(ball.vx, ball.vy);
+        const angle = hit * (Math.PI / 3); // 最大 60 度
+        ball.vx = Math.sin(angle) * speed;
+        ball.vy = -Math.abs(Math.cos(angle) * speed);
+        ball.y = paddle.y - ball.r;
+      }
+
+      // 砖块碰撞（简单 AABB）
+      for (const b of bricks) {
+        if (!b.alive) continue;
+        const nx = Math.max(b.x, Math.min(ball.x, b.x + b.w));
+        const ny = Math.max(b.y, Math.min(ball.y, b.y + b.h));
+        const dx = ball.x - nx, dy = ball.y - ny;
+        if (dx * dx + dy * dy <= ball.r * ball.r) {
+          b.hp--;
+          if (b.hp <= 0) {
+            b.alive = false;
+            score += 10;
+            spawnParticles(b.x + b.w / 2, b.y + b.h / 2, b.color);
+            if (Math.random() < dropChance()) spawnDrop(b.x + b.w / 2, b.y + b.h);
+          } else {
+            score += 2;
+            spawnParticles(b.x + b.w / 2, b.y + b.h / 2, '#cbd5e1');
+          }
+          // 判断是从上下还是左右撞入，决定反弹方向
+          if (Math.abs(dx) > Math.abs(dy)) ball.vx *= -1; else ball.vy *= -1;
+          break;
+        }
+      }
+    }
+
+    // 所有球都掉了 → 扣命
+    if (balls.length === 0) {
+      lives--;
+      if (lives <= 0) { state = 'over'; showOverlay('游戏结束', `得分：${score}`, '重新开始'); return; }
+      toast(`还剩 ${lives} 条命，加油！`, '#fbbf24');
+      resetBall(); state = 'ready';
+      return;
+    }
+
+    // 过关
+    if (bricks.every(b => !b.alive)) {
+      drops = [];
+      if (level >= MAX_LEVEL) { state = 'win'; showOverlay('恭喜通关！', `最终得分：${score}`, '再玩一次'); }
+      else nextLevel();
+    }
+  }
+
+  function spawnParticles(x, y, color) {
+    for (let i = 0; i < 10; i++) {
+      const a = Math.random() * Math.PI * 2, s = 1 + Math.random() * 3;
+      particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 30, color });
+    }
+  }
+
+  // ---------- 渲染 ----------
+  function draw() {
+    ctx.save();
+    ctx.scale(scale, scale);
+
+    // 背景渐变
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#101a33');
+    g.addColorStop(1, '#0b0f1a');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    // 顶部信息栏
+    ctx.fillStyle = 'rgba(255,255,255,.06)';
+    ctx.fillRect(0, 0, W, 64);
+    ctx.fillStyle = '#eaf2ff';
+    ctx.font = 'bold 20px sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillText(`得分 ${score}`, 16, 32);
+    ctx.textAlign = 'center';
+    ctx.fillText(`第 ${level} 关`, W / 2, 32);
+    ctx.textAlign = 'right';
+    ctx.fillText('❤'.repeat(lives) || '—', W - 16, 32);
+
+    // 砖块
+    for (const b of bricks) {
+      if (!b.alive) continue;
+      ctx.fillStyle = b.color;
+      if (b.hp > 1) ctx.globalAlpha = 0.85;   // 硬砖略暗，表示更结实
+      roundRect(b.x, b.y, b.w, b.h, 4);
+      ctx.fill();
+      // 高光
+      ctx.fillStyle = 'rgba(255,255,255,.25)';
+      roundRect(b.x, b.y, b.w, b.h / 2.5, 4);
+      ctx.fill();
+      if (b.hp > 1) {
+        // 硬砖描边 + 裂纹提示
+        ctx.strokeStyle = 'rgba(255,255,255,.6)';
+        ctx.lineWidth = 1.5;
+        roundRect(b.x + 1, b.y + 1, b.w - 2, b.h - 2, 3);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(b.x + b.w * 0.35, b.y + 3);
+        ctx.lineTo(b.x + b.w * 0.5, b.y + b.h * 0.55);
+        ctx.lineTo(b.x + b.w * 0.62, b.y + b.h - 3);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // 掉落的道具
+    for (const d of drops) {
+      const def = POWERUPS[d.type];
+      ctx.fillStyle = def.color;
+      ctx.shadowColor = def.color;
+      ctx.shadowBlur = 10;
+      ctx.beginPath();
+      ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 13px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(def.icon, d.x, d.y + 1);
+    }
+
+    // 防坠落护盾
+    if (frame < shieldUntil) {
+      const alpha = 0.5 + 0.3 * Math.sin(frame * 0.15);
+      ctx.fillStyle = `rgba(34,211,238,${alpha})`;
+      ctx.shadowColor = '#22d3ee';
+      ctx.shadowBlur = 16;
+      roundRect(0, H - 12, W, 8, 4);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+
+    // 挡板
+    const pg = ctx.createLinearGradient(paddle.x, 0, paddle.x + paddle.w, 0);
+    pg.addColorStop(0, '#60a5fa'); pg.addColorStop(1, '#a78bfa');
+    ctx.fillStyle = pg;
+    roundRect(paddle.x, paddle.y, paddle.w, paddle.h, 7);
+    ctx.fill();
+    // 加速道具生效时挡板发光
+    if (effects.speed > frame) {
+      ctx.strokeStyle = 'rgba(59,130,246,.9)';
+      ctx.lineWidth = 2;
+      roundRect(paddle.x - 1, paddle.y - 1, paddle.w + 2, paddle.h + 2, 7);
+      ctx.stroke();
+    }
+
+    // 球（支持多球）
+    ctx.fillStyle = '#fbbf24';
+    ctx.shadowColor = '#fbbf24';
+    ctx.shadowBlur = 12;
+    for (const ball of balls) {
+      ctx.beginPath();
+      ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+
+    // 粒子
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 0.12 * dt; p.life -= dt;
+      if (p.life <= 0) { particles.splice(i, 1); continue; }
+      ctx.globalAlpha = p.life / 30;
+      ctx.fillStyle = p.color;
+      ctx.fillRect(p.x - 2, p.y - 2, 4, 4);
+      ctx.globalAlpha = 1;
+    }
+
+    // 浮动提示（关卡/道具信息）
+    ctx.textAlign = 'center';
+    let ty = 130;
+    for (let i = toasts.length - 1; i >= 0; i--) {
+      const t = toasts[i];
+      t.life -= dt;
+      if (t.life <= 0) { toasts.splice(i, 1); continue; }
+      ctx.globalAlpha = Math.min(1, t.life / 40);
+      ctx.fillStyle = t.color;
+      ctx.font = 'bold 22px sans-serif';
+      ctx.fillText(t.text, W / 2, ty);
+      ty -= 30;
+      ctx.globalAlpha = 1;
+    }
+
+    // 生效中的道具计时条
+    const badges = [];
+    if (effects.extend > frame) badges.push(['长', '#22c55e', effects.extend - frame]);
+    if (effects.shrink > frame) badges.push(['短', '#ef4444', effects.shrink - frame]);
+    if (effects.speed > frame)  badges.push(['速', '#3b82f6', effects.speed - frame]);
+    if (frame < shieldUntil)    badges.push(['盾', '#22d3ee', shieldUntil - frame]);
+    let bx = 16;
+    for (const [icon, color, left] of badges) {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(bx + 9, 82, 9, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 11px sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(icon, bx + 9, 83);
+      // 剩余时间小条
+      ctx.fillStyle = 'rgba(255,255,255,.35)';
+      ctx.fillRect(bx + 20, 80, 26, 5);
+      ctx.fillStyle = color;
+      ctx.fillRect(bx + 20, 80, 26 * Math.min(1, left / 600), 5);
+      bx += 56;
+    }
+
+    // 待机提示
+    if (state === 'ready') {
+      ctx.fillStyle = 'rgba(255,255,255,.75)';
+      ctx.font = '16px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('点击 / 轻触屏幕 发射小球', W / 2, H - 150);
+    }
+
+    ctx.restore();
+  }
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  // ---------- 主循环 ----------
+  function loop(now) {
+    if (lastTime === null || now === undefined) dt = 1;
+    else dt = Math.max(0, Math.min((now - lastTime) / (1000 / 60), 3));
+    if (now !== undefined) lastTime = now;
+    update();
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // ---------- 覆盖层 ----------
+  function showOverlay(title, msg, btnText) {
+    ovTitle.textContent = title;
+    ovMsg.innerHTML = msg;
+    ovBtn.textContent = btnText;
+    overlay.classList.remove('hidden');
+  }
+
+  ovBtn.addEventListener('click', () => {
+    overlay.classList.add('hidden');
+    if (state === 'over' || state === 'win') newGame();
+    state = 'ready';
+  });
+
+  newGame();
+  loop();
+})();
+</script>
+</body>
+</html>
