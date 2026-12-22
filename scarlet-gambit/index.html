@@ -1,0 +1,934 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>红藤秘弈 · Scarlet Gambit</title>
+<!--
+  《白银之城》卡牌小游戏「红藤秘弈」复刻（第一版）
+  范围：孤棘牌组 + 包厢 I 门外人大厅（6 回合，目标分 120/225/300/1000/1500/2000）
+  单文件 HTML+CSS+原生 JS，无外部依赖。
+
+  代码分区：
+    1. 数据定义（花色/牌型/印记/附加效果/知情者/拉格/火漆/包厢）
+    2. 牌型判定 evaluateHand（独立函数）
+    3. 计分 computePlay（独立函数）
+    4. 游戏状态与流程 newGame / drawToLimit / doPlay / doDiscard / endRound（独立函数）
+    5. 商店 genShop / buy* / sellInf / reroll（独立函数）
+    6. 界面渲染与动画
+    7. 自测（牌型判定与官方计分示例）
+
+  规则中未确认处采用「建议默认值」，代码中以 [默认值] 注释标出：
+    - 抽牌堆用完 → 弃牌堆洗回抽牌堆
+    - 被摧毁的牌本局移出
+    - 火漆与拉格共用 2 个消耗品栏，可先买后用；拉格使用时立即升级
+    - 计分时牌按从左到右、知情者从上到下
+    - 混沌印记牌无点数无花色，判定时视为万能牌（[默认值]，规则只给了 +50 传闻）
+-->
+<style>
+  :root{
+    --bg:#171223; --panel:#221a33; --panel2:#2c2244; --line:#43355e;
+    --ink:#e8e2f2; --dim:#9a8fb8; --rose:#d4526e; --gold:#e8c874;
+    --chips:#4aa3df; --mult:#e05555; --good:#6fcf7c;
+  }
+  *{box-sizing:border-box; margin:0; padding:0; user-select:none;}
+  body{background:var(--bg); color:var(--ink); font-family:"Microsoft YaHei",system-ui,sans-serif; height:100vh; display:flex; flex-direction:column; overflow:hidden;}
+  header{display:flex; align-items:center; gap:16px; padding:8px 16px; background:var(--panel); border-bottom:1px solid var(--line);}
+  header h1{font-size:18px; color:var(--rose); letter-spacing:2px;}
+  header .sub{color:var(--dim); font-size:13px;}
+  #main{flex:1; display:flex; min-height:0;}
+  /* 左侧面板 */
+  #left{width:230px; background:var(--panel); border-right:1px solid var(--line); padding:14px; display:flex; flex-direction:column; gap:10px; font-size:14px;}
+  .stat{background:var(--panel2); border:1px solid var(--line); border-radius:8px; padding:8px 10px;}
+  .stat .k{color:var(--dim); font-size:12px;}
+  .stat .v{font-size:20px; font-weight:bold; margin-top:2px;}
+  .stat .v.small{font-size:15px;}
+  .chips{color:var(--chips);} .mult{color:var(--mult);} .gold{color:var(--gold);}
+  #barwrap{height:10px; background:#1a1428; border-radius:5px; overflow:hidden; border:1px solid var(--line);}
+  #progressbar{height:100%; width:0%; background:linear-gradient(90deg,var(--rose),var(--gold)); transition:width .5s;}
+  /* 中间主区 */
+  #center{flex:1; display:flex; flex-direction:column; min-width:0;}
+  /* 顶部：知情者 + 消耗品 */
+  #topbars{padding:8px 12px; display:flex; gap:12px; border-bottom:1px solid var(--line); background:#1d1730;}
+  .barlabel{font-size:12px; color:var(--dim); margin-bottom:4px;}
+  .slotrow{display:flex; gap:6px; min-height:52px; flex-wrap:wrap; align-items:flex-start;}
+  .inf{background:linear-gradient(160deg,#3a2c58,#2a2040); border:1px solid var(--rose); border-radius:8px; padding:6px 8px; font-size:12px; cursor:grab; max-width:150px; position:relative;}
+  .inf .nm{color:var(--gold); font-weight:bold;}
+  .inf .ds{color:var(--dim); font-size:11px; line-height:1.3; margin-top:2px;}
+  .inf .sell{position:absolute; top:-6px; right:-6px; background:var(--mult); color:#fff; border:none; border-radius:50%; width:18px; height:18px; font-size:11px; cursor:pointer;}
+  .cons{background:linear-gradient(160deg,#1f3a2c,#182c22); border:1px solid var(--good); border-radius:8px; padding:6px 8px; font-size:12px; cursor:pointer; max-width:130px;}
+  .cons .nm{color:#a8e6b0; font-weight:bold;}
+  .cons .ds{color:var(--dim); font-size:11px; margin-top:2px;}
+  .emptyhint{color:#5a4f78; font-size:12px; padding:14px 6px;}
+  /* 出牌/结果展示区 */
+  #stage{flex:1; display:flex; align-items:center; justify-content:center; position:relative; overflow:hidden;}
+  #resultbox{text-align:center; min-height:160px;}
+  .rline{opacity:0; transform:translateY(14px); transition:all .4s ease; margin:6px 0;}
+  .rline.show{opacity:1; transform:translateY(0);}
+  .rtype{font-size:26px; color:var(--gold); letter-spacing:4px;}
+  .rchips{font-size:34px; color:var(--chips); font-weight:bold;}
+  .rmult{font-size:34px; color:var(--mult); font-weight:bold;}
+  .rscore{font-size:44px; color:#fff; font-weight:bold; text-shadow:0 0 18px var(--rose);}
+  #msgline{position:absolute; bottom:10px; left:0; right:0; text-align:center; color:var(--dim); font-size:13px;}
+  /* 商店 */
+  #shopwrap{display:none; flex:1; flex-direction:column; padding:14px 18px; overflow:auto;}
+  #shopwrap h2{color:var(--gold); font-size:18px; margin-bottom:10px;}
+  #shopgrid{display:flex; gap:12px; flex-wrap:wrap;}
+  .shopitem{width:190px; background:var(--panel2); border:1px solid var(--line); border-radius:10px; padding:10px; cursor:pointer; position:relative;}
+  .shopitem:hover{border-color:var(--gold);}
+  .shopitem .tag{font-size:11px; color:var(--dim);}
+  .shopitem .nm{color:var(--gold); font-weight:bold; margin:4px 0;}
+  .shopitem .ds{font-size:12px; color:var(--ink); line-height:1.4; min-height:50px;}
+  .shopitem .pr{margin-top:6px; color:var(--chips); font-weight:bold;}
+  .shopitem.sold{opacity:.35; pointer-events:none;}
+  #shopbtns{margin-top:14px; display:flex; gap:10px;}
+  /* 底部：手牌与按钮 */
+  #bottom{border-top:1px solid var(--line); background:#1d1730; padding:10px 14px;}
+  #hand{display:flex; gap:8px; justify-content:center; min-height:110px; flex-wrap:wrap;}
+  .card{width:70px; height:100px; background:#f4eede; border-radius:8px; border:2px solid #b9ad8f; color:#222; position:relative; cursor:pointer; display:flex; flex-direction:column; padding:4px 6px; transition:transform .12s; font-family:Georgia,serif;}
+  .card:hover{transform:translateY(-6px);}
+  .card.sel{transform:translateY(-14px); border-color:var(--rose); box-shadow:0 0 12px rgba(212,82,110,.7);}
+  .card .rk{font-size:20px; font-weight:bold;}
+  .card .su{font-size:20px; text-align:center; flex:1; display:flex; align-items:center; justify-content:center;}
+  .card .rk2{font-size:14px; text-align:right; transform:rotate(180deg);}
+  .card .bdges{position:absolute; top:-8px; right:-6px; display:flex; gap:2px;}
+  .badge{font-size:10px; padding:1px 4px; border-radius:6px; color:#fff;}
+  .badge.seal{background:#7a4bd0;} .badge.ed{background:#d0862b;}
+  #controls{display:flex; gap:10px; justify-content:center; margin-top:10px; align-items:center;}
+  button.big{background:var(--rose); color:#fff; border:none; border-radius:8px; padding:9px 26px; font-size:15px; cursor:pointer;}
+  button.big:disabled{background:#55445f; cursor:default;}
+  button.mid{background:var(--panel2); color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:8px 16px; font-size:13px; cursor:pointer;}
+  button.mid:hover{border-color:var(--gold);}
+  #targethint{color:var(--dim); font-size:13px;}
+  /* 覆盖层 */
+  #overlay{position:fixed; inset:0; background:rgba(10,6,20,.85); display:none; align-items:center; justify-content:center; z-index:50;}
+  #overlay .box{background:var(--panel); border:2px solid var(--rose); border-radius:14px; padding:36px 48px; text-align:center;}
+  #overlay h2{font-size:30px; margin-bottom:14px;}
+  #overlay p{color:var(--dim); margin-bottom:20px;}
+  #selftest{margin:14px; font-size:12px; color:var(--dim); border-top:1px solid var(--line); padding-top:8px;}
+  #selftest b.ok{color:var(--good);} #selftest b.bad{color:var(--mult);}
+
+  .card.tgt{border-color:var(--gold); box-shadow:0 0 14px rgba(232,200,116,.95); transform:translateY(-14px);}
+  /* 商店模式：隐藏出牌展示区与手牌区，商店独占中间区域，按钮不再被手牌区遮挡 */
+  body.inshop #stage, body.inshop #bottom{display:none;}
+  body.inshop #shopwrap{display:flex;}
+  #shopwrap{min-height:0;}
+  #shopbtns{flex-wrap:wrap;}
+  /* 自测：默认收起，只留一个小按钮 */
+  #selftestwrap{position:fixed; right:6px; bottom:4px; z-index:40; text-align:right; max-width:min(92vw,900px);}
+  #selftestbtn{background:transparent; border:1px solid var(--line); color:var(--dim); border-radius:6px; font-size:11px; padding:1px 7px; cursor:pointer; opacity:.7;}
+  #selftestbtn:hover{opacity:1; border-color:var(--gold);}
+  #selftest{display:none; margin:4px 0 0; padding:6px 8px; background:var(--panel); border:1px solid var(--line); border-radius:8px; text-align:left; max-height:40vh; overflow:auto;}
+  #selftest.open{display:block;}
+  /* 手机 / 窄屏 */
+  @media (max-width:760px){
+    body{height:100dvh;}
+    header{padding:5px 10px; gap:8px; flex-wrap:wrap;}
+    header h1{font-size:16px; letter-spacing:1px;}
+    header .sub{font-size:11px;}
+    #main{flex-direction:column;}
+    #left{width:100%; flex-direction:row; flex-wrap:wrap; gap:5px; padding:5px 6px; border-right:none; border-bottom:1px solid var(--line);}
+    #left .stat{flex:1 1 30%; min-width:0; padding:3px 6px; border-radius:6px;}
+    #left .stat .k{font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
+    #left .stat .v{font-size:15px; margin-top:0;}
+    #left .stat .v.small{font-size:13px;}
+    #barwrap{height:5px; margin-top:3px !important;}
+    #topbars{padding:5px 8px; gap:8px;}
+    #topbars > div{min-width:0;}
+    .slotrow{min-height:30px; gap:5px;}
+    .inf,.cons{max-width:120px; padding:4px 6px;}
+    .inf .ds,.cons .ds{font-size:10px;}
+    .emptyhint{padding:6px 4px; font-size:11px;}
+    #stage{min-height:0;}
+    #resultbox{min-height:0;}
+    .rtype{font-size:20px;} .rchips,.rmult{font-size:24px;} .rscore{font-size:30px;}
+    .rline{margin:2px 0;}
+    #msgline{font-size:11px; bottom:4px; padding:0 6px;}
+    #bottom{padding:6px 6px 8px;}
+    #hand{flex-wrap:nowrap; justify-content:flex-start; overflow-x:auto; min-height:84px; gap:5px; padding:12px 2px 2px; -webkit-overflow-scrolling:touch;}
+    #hand .card{flex:0 0 auto;}
+    .card{width:54px; height:78px; padding:3px 4px;}
+    .card .rk{font-size:16px;} .card .su{font-size:16px;} .card .rk2{font-size:11px;}
+    #controls{flex-wrap:wrap; gap:6px; margin-top:6px;}
+    button.big{padding:8px 18px; font-size:14px;}
+    button.mid{padding:7px 10px; font-size:12px;}
+    #selinfo{font-size:11px; width:100%; text-align:center;}
+    #targethint{font-size:12px;}
+    #shopwrap{padding:8px 10px;}
+    #shopgrid{gap:8px;}
+    .shopitem{width:calc(50% - 4px); padding:8px;}
+    .shopitem .ds{min-height:0;}
+    #overlay .box{padding:22px 18px; margin:12px; max-width:92vw;}
+    #overlay h2{font-size:24px;}
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>红藤秘弈</h1>
+  <span class="sub" id="hdrinfo"></span>
+</header>
+<div id="main">
+  <aside id="left">
+    <div class="stat"><div class="k">本回合目标分</div><div class="v gold" id="starget"></div>
+      <div id="barwrap" style="margin-top:6px;"><div id="progressbar"></div></div></div>
+    <div class="stat"><div class="k">当前累计得分</div><div class="v" id="sscore"></div></div>
+    <div class="stat"><div class="k">上次出牌（传闻 × 可信度）</div><div class="v small" id="slast"></div></div>
+    <div class="stat"><div class="k">剩余出牌 / 弃牌</div><div class="v small" id="spp"></div></div>
+    <div class="stat"><div class="k">秘密线索</div><div class="v chips" id="sinfo"></div></div>
+    <div class="stat"><div class="k">牌堆 / 弃牌堆</div><div class="v small" id="sdeck"></div></div>
+  </aside>
+  <section id="center">
+    <div id="topbars">
+      <div style="flex:1.6;">
+        <div class="barlabel">知情者（<span id="infcount"></span>/5，可拖动排序，从上到下生效）</div>
+        <div class="slotrow" id="infordrow"></div>
+      </div>
+      <div style="flex:1;">
+        <div class="barlabel">消耗品（<span id="coscount"></span>/2）[默认值：拉格与火漆共用]</div>
+        <div class="slotrow" id="cosrow"></div>
+      </div>
+    </div>
+    <div id="stage">
+      <div id="resultbox"></div>
+      <div id="msgline"></div>
+    </div>
+    <div id="shopwrap">
+      <h2>桌边服务</h2>
+      <div id="shopgrid"></div>
+      <div id="shopbtns">
+        <button class="mid" id="btnreroll"></button>
+        <button class="mid" id="btnnext">开始下一回合 ▶</button>
+      </div>
+    </div>
+    <div id="bottom">
+      <div id="targethint"></div>
+      <div id="hand"></div>
+      <div id="controls">
+        <button class="big" id="btnplay">出牌</button>
+        <button class="mid" id="btndiscard">弃牌</button>
+        <button class="mid" id="btnsort1">按点数排序</button>
+        <button class="mid" id="btnsort2">按花色排序</button>
+        <span id="selinfo"></span>
+      </div>
+    </div>
+  </section>
+</div>
+<div id="overlay"><div class="box"><h2 id="ovtitle"></h2><p id="ovtext"></p><button class="big" onclick="location.reload()">重新开始</button></div></div>
+<div id="selftestwrap"><button id="selftestbtn" type="button">自测 ▸</button><div id="selftest"></div></div>
+
+<script>
+"use strict";
+/* =========================================================
+ * 1. 数据定义
+ * ========================================================= */
+const SUITS=[
+  {id:'rose',   name:'蔷薇', color:'#d0405e', sym:'✿'},
+  {id:'feather',name:'羽毛', color:'#3f8fae', sym:'❦'},
+  {id:'snow',   name:'雪花', color:'#5a6fd0', sym:'❄'},
+  {id:'crescent',name:'月牙', color:'#b8891e',sym:'☾'},
+];
+const SUIT_BY=Object.fromEntries(SUITS.map(s=>[s.id,s]));
+const RANK_TXT={11:'J',12:'Q',13:'K',14:'A'};
+const rankTxt=r=>RANK_TXT[r]||String(r);
+// 每张牌计分时提供的传闻：数字牌=点数，J/Q/K=10，A=11
+function cardBaseChips(c){
+  if(c.seal===SEAL.hundun) return 0;           // 混沌：无点数，传闻由印记给
+  if(c.rank>=14) return 11;
+  if(c.rank>=11) return 10;
+  return c.rank;
+}
+const isFace=c=>c.rank>=11&&c.rank<=13;
+const isOdd=c=>c.rank===14||[3,5,7,9].includes(c.rank);
+const isEven=c=>[2,4,6,8,10].includes(c.rank);
+
+// 印记 / 附加效果
+const SEAL={jieduo:'劫夺',zhongxiao:'重啸',xingshi:'形变',xianshen:'献身',zhihuo:'蛰伏',jiachi:'挟持',qiji:'契机',hundun:'混沌'};
+const EDITIONS={kongbu:'恐惧',jiaohua:'狡猾',yuyue:'愉悦'};
+
+/* 9 种牌型（1 级基础值 + 每升 1 级成长） */
+const TYPES={
+  straight_flush:{name:'族中秘闻', base:[100,10], up:[40,5]},
+  four:          {name:'四家族',   base:[80,8],   up:[40,4]},
+  full_house:    {name:'三二互证', base:[60,6],   up:[25,3]},
+  flush:         {name:'同族',     base:[50,6],   up:[15,3]},
+  straight:      {name:'连环',     base:[40,4],   up:[30,3]},
+  three:         {name:'三方',     base:[40,3],   up:[20,2]},
+  two_pair:      {name:'双发',     base:[40,2],   up:[20,2]},
+  pair:          {name:'成对',     base:[30,2],   up:[15,2]},
+  high:          {name:'散证',     base:[10,1],   up:[10,2]},
+};
+/* 「包含」关系（知情者判定用） */
+const CONTAINS={
+  straight_flush:['flush','straight'],
+  four:['pair','three','two_pair'],
+  full_house:['pair','two_pair'],          // 葫芦不包含「三方」
+  flush:['flush'],
+  straight:['straight'],
+  three:['three','pair'],                 // 三方包含「成对」
+  two_pair:['two_pair','pair'],
+  pair:['pair'],
+  high:[],
+};
+function hasType(type,t){ return CONTAINS[type].includes(t); }
+
+/* 拉格汽水：9 种，价格都是 3，使用时对应牌型 +1 级 [默认值：立即升级] */
+const LAGERS=[
+  {key:'amber',   name:'琥珀拉格', hand:'pair'},
+  {key:'sanhua',  name:'三花拉格', hand:'three'},
+  {key:'smoke',   name:'烟熏拉格', hand:'full_house'},
+  {key:'sicai',   name:'四彩拉格', hand:'four'},
+  {key:'tongxin', name:'同心拉格', hand:'flush'},
+  {key:'wuyue',   name:'五月拉格', hand:'straight'},
+  {key:'shuangliao',name:'双料拉格',hand:'two_pair'},
+  {key:'wanmei',  name:'完美拉格', hand:'straight_flush'},
+  {key:'gudu',    name:'孤独拉格', hand:'high'},
+].map(x=>({...x,price:3,kind:'lager',desc:`${TYPES[x.hand].name}等级 +1`}));
+
+/* 18 种火漆印章 */
+const SEALS=[
+  {id:'fuquan',   name:'赋权',  price:3, need:0, seal:'zhongxiao', desc:'给 2 张随机牌加「重啸」印记(+4可信度)'},
+  {id:'shengge',  name:'升格',  price:3, need:0, seal:'jieduo',    desc:'给 2 张随机牌加「劫夺」印记(+30传闻)'},
+  {id:'lianjin',  name:'炼金',  price:3, need:1, seal:'xingshi',   desc:'给 1 张牌加「形变」印记(可视为任意花色)'},
+  {id:'yiliu',    name:'溢流',  price:4, need:0, instant:'info',   desc:'秘密线索翻倍（最多额外 +20）'},
+  {id:'jiejing',  name:'结晶',  price:2, need:0, suit:'snow',      desc:'随机最多 3 张手牌变成雪花'},
+  {id:'zhenchi',  name:'振翅',  price:2, need:0, suit:'feather',   desc:'随机最多 3 张手牌变成羽毛'},
+  {id:'shengxi',  name:'生息',  price:2, need:0, suit:'rose',      desc:'随机最多 3 张手牌变成蔷薇'},
+  {id:'quguang',  name:'趋光',  price:2, need:0, suit:'crescent',  desc:'随机最多 3 张手牌变成月牙'},
+  {id:'shanshan', name:'嬗变',  price:3, need:1, seal:'hundun',    desc:'给 1 张牌加「混沌」印记(+50传闻，万能)'},
+  {id:'xiji',     name:'熄迹',  price:3, need:1, seal:'zhihuo',    desc:'给 1 张牌加「蛰伏」印记(留手中×1.5可信度)'},
+  {id:'xianli',   name:'献礼',  price:3, need:1, seal:'xianshen',  desc:'给 1 张牌加「献身」印记(×2可信度，打出25%概率摧毁)'},
+  {id:'jiasuo',   name:'枷锁',  price:3, need:1, seal:'jiachi',    desc:'给 1 张牌加「挟持」印记(回合结束在手中+3线索)'},
+  {id:'weishe',   name:'威慑',  price:5, need:1, ed:'kongbu',      desc:'给 1 张牌加「恐惧」(+50传闻)'},
+  {id:'jiaoshi',  name:'矫饰',  price:6, need:1, ed:'jiaohua',     desc:'给 1 张牌加「狡猾」(+10可信度)'},
+  {id:'quyue',    name:'取悦',  price:7, need:1, ed:'yuyue',       desc:'给 1 张牌加「愉悦」(×1.5可信度)'},
+  {id:'liebian',  name:'裂变',  price:5, need:1, inst:'copy',      desc:'复制 1 张手牌'},
+  {id:'jiyu',     name:'机遇',  price:3, need:1, seal:'qiji',      desc:'给 1 张牌加「契机」印记(20%+20可信度；7%+20线索)'},
+  {id:'shuaijian',name:'衰变',  price:3, need:2, min:1, inst:'destroy', desc:'摧毁最多 2 张牌 [以简中为准：最多2张]'},
+];
+
+/* 普通知情者池（约 20+ 个，含四色之冠、各牌型加成、辐射、特权、挑剔等） */
+const INFS=[
+  {id:'shuangxue',name:'霜雪之冠',price:5,desc:'雪花花色的牌计分时 +3 可信度',onScore:c=>{c.mult+=3*c.scoring.filter(x=>x.suit==='snow').length;}},
+  {id:'xueqiang',name:'血蔷之冠',price:5,desc:'蔷薇花色的牌计分时 +3 可信度',onScore:c=>{c.mult+=3*c.scoring.filter(x=>x.suit==='rose').length;}},
+  {id:'jinyue',name:'金月之冠',price:5,desc:'月牙花色的牌计分时 +3 可信度',onScore:c=>{c.mult+=3*c.scoring.filter(x=>x.suit==='crescent').length;}},
+  {id:'changfeng',name:'长风之冠',price:5,desc:'羽毛花色的牌计分时 +3 可信度',onScore:c=>{c.mult+=3*c.scoring.filter(x=>x.suit==='feather').length;}},
+  {id:'shuangzi',name:'双子之冠',price:3,desc:'含成对时 +8 可信度',onScore:c=>{if(c.has('pair'))c.mult+=8;}},
+  {id:'zhongzhe',name:'众者之冠',price:4,desc:'含三方时 +12 可信度',onScore:c=>{if(c.has('three'))c.mult+=12;}},
+  {id:'jingzhong',name:'镜中之冠',price:5,desc:'含双发时 +10 可信度',onScore:c=>{if(c.has('two_pair'))c.mult+=10;}},
+  {id:'liutang',name:'流淌之冠',price:4,desc:'含连环时 +12 可信度',onScore:c=>{if(c.has('straight'))c.mult+=12;}},
+  {id:'tongle',name:'同乐之冠',price:4,desc:'含同族时 +10 可信度',onScore:c=>{if(c.has('flush'))c.mult+=10;}},
+  {id:'luansheng',name:'孪生之冠',price:3,desc:'含成对时 +50 传闻',onScore:c=>{if(c.has('pair'))c.chips+=50;}},
+  {id:'sanwei',name:'三位之冠',price:4,desc:'含三方时 +80 传闻',onScore:c=>{if(c.has('three'))c.chips+=80;}},
+  {id:'moqi',name:'默契之冠',price:4,desc:'含双发时 +60 传闻',onScore:c=>{if(c.has('two_pair'))c.chips+=60;}},
+  {id:'chengji',name:'承继之冠',price:4,desc:'含连环时 +60 传闻',onScore:c=>{if(c.has('straight'))c.chips+=60;}},
+  {id:'xueqin',name:'血亲之冠',price:4,desc:'含同族时 +60 传闻',onScore:c=>{if(c.has('flush'))c.chips+=60;}},
+  {id:'fushi',name:'辐射',price:3,desc:'每张打出的牌都计分',onScore:()=>{}}, // 效果在 computePlay 中处理
+  {id:'baiyinshengzhang',name:'白银生长',price:6,desc:'回合结束时 +4 秘密线索',endRound:s=>{s.info+=4;}},
+  {id:'jianjian',name:'节俭',price:5,desc:'每剩 1 次弃牌 +25 传闻',onScore:c=>{c.chips+=25*c.s.discardsLeft;}},
+  {id:'teshu',name:'特权',price:4,desc:'手牌上限 +1',handLimit:1},
+  {id:'tiaoti',name:'挑剔',price:4,desc:'弃牌次数 +1',extraDiscards:1},
+  {id:'shangliu',name:'上流阶层',price:4,desc:'人物传闻(J/Q/K)计分时 +30 传闻',onScore:c=>{c.chips+=30*c.scoring.filter(isFace).length;}},
+  {id:'shouxiu',name:'首秀',price:5,desc:'人物传闻计分时 +6 可信度',onScore:c=>{c.mult+=6*c.scoring.filter(isFace).length;}},
+  {id:'qiongtu',name:'穷途之冠',price:5,desc:'剩余弃牌 ≥2 时 +15 可信度',onScore:c=>{if(c.s.discardsLeft>=2)c.mult+=15;}},
+  {id:'shuangshe',name:'双射之冠',price:5,desc:'含成对时，自身 +8 可信度（累积成长）',onScore:(c,inst)=>{if(c.has('pair'))inst.grow=(inst.grow||0)+8; c.mult+=(inst.grow||0);}},
+  {id:'xiangchong',name:'相冲突集',price:3,desc:'计分牌不少于 2 张且点数各不相同 +60 传闻',onScore:c=>{
+      const sc=c.scoring.filter(x=>x.seal!==SEAL.hundun);
+      if(c.scoring.length>=2&&new Set(sc.map(x=>x.rank)).size===sc.length&&sc.length===c.scoring.length)c.chips+=60;}},
+  {id:'ouhe',name:'偶合之冠',price:4,desc:'偶数牌计分时 +4 可信度',onScore:c=>{c.mult+=4*c.scoring.filter(isEven).length;}},
+  {id:'qiqiao',name:'奇巧之冠',price:4,desc:'奇数牌(A/9/7/5/3)计分时 +31 传闻',onScore:c=>{c.chips+=31*c.scoring.filter(isOdd).length;}},
+  {id:'erjin',name:'二进之冠',price:4,desc:'只有 2 张牌计分时 +15 可信度',onScore:c=>{if(c.scoring.length===2)c.mult+=15;}},
+  {id:'qizi',name:'弃子之冠',price:3,desc:'每有 1 张不计分的牌 +20 传闻',onScore:c=>{c.chips+=20*(c.all.length-c.scoring.length);}},
+  {id:'tongmou',name:'同谋',price:4,desc:'每有 1 名知情者自身 +3 可信度',onScore:c=>{c.mult+=3*c.s.informants.length;}},
+];
+const INF_BY=Object.fromEntries(INFS.map(d=>[d.id,d]));
+
+/* 包厢 I 门外人大厅：6 回合目标分（已确认） */
+const LOUNGE_I={rounds:6, targets:[120,225,300,1000,1500,2000], winBase:4};
+
+/* =========================================================
+ * 2. 牌型判定（独立函数）
+ *    返回 {type, scoreIds:[card.id,...]}
+ *    顺子/同花顺中 A 不能当 1：最小 23456，最大 10JQKA
+ * ========================================================= */
+let _uid=1; const uid=()=>_uid++;
+function makeDeck(){
+  const d=[];
+  for(const s of SUITS) for(let r=2;r<=14;r++) d.push({id:uid(),suit:s.id,rank:r,seal:null,ed:null});
+  return d;
+}
+function shuffle(a){ for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]];} return a; }
+
+function evaluateHand(cards){
+  const n=cards.length;
+  const wilds=cards.filter(c=>c.seal===SEAL.hundun);      // 混沌：万能
+  const fixed=cards.filter(c=>c.seal!==SEAL.hundun);
+  const w=wilds.length;
+
+  // 花色（形变印记视为任意花色）
+  const suitPool=fixed.filter(c=>c.seal!==SEAL.xingshi);
+  const suitSet=new Set(suitPool.map(c=>c.suit));
+  const isFlush = n===5 && suitSet.size<=1;
+
+  // 顺子（A 只能当最大）
+  let isStraight=false;
+  if(n===5){
+    const fr=fixed.map(c=>c.rank);
+    if(new Set(fr).size===fr.length){ // 固定牌无重复，剩余空位全由万能牌填补
+      for(let st=2;st<=10&&!isStraight;st++){
+        if(fr.every(r=>r>=st&&r<=st+4)) isStraight=true;
+      }
+    }
+  }
+
+  // 点数组合（万能牌可当任意点数）：枚举万能牌点数分配，取最强牌型
+  const counts={};
+  fixed.forEach(c=>counts[c.rank]=(counts[c.rank]||0)+1);
+  const poolR=[...new Set([...Object.keys(counts).map(Number),2,3,4,5,6,7,8,9,10,11,12,13,14])].sort((a,b)=>a-b);
+  let best={weight:0,type:'high',ids:[]};
+  const consider=(assign)=>{
+    const c2={...counts}, wildByRank={};
+    wilds.forEach((wc,i)=>{const r=assign[i]; c2[r]=(c2[r]||0)+1; (wildByRank[r]=wildByRank[r]||[]).push(wc);});
+    const ents=Object.entries(c2).map(([r,c])=>({r:+r,c})).sort((a,b)=>b.c-a.c||b.r-a.r);
+    const idsOf=i=>[
+      ...fixed.filter(c=>c.rank===ents[i].r).map(c=>c.id),
+      ...(wildByRank[ents[i].r]||[]).map(c=>c.id)
+    ];
+    const c0=ents[0]?ents[0].c:0, c1=ents[1]?ents[1].c:0;
+    let f;
+    if(c0>=4)      f={t:'four',w:8,ids:idsOf(0).slice(0,4)};
+    else if(c0>=3&&c1>=2) f={t:'full_house',w:7,ids:[...idsOf(0),...idsOf(1)]};
+    else if(c0>=3) f={t:'three',w:4,ids:idsOf(0)};
+    else if(c0>=2&&c1>=2) f={t:'two_pair',w:3,ids:[...idsOf(0),...idsOf(1)]};
+    else if(c0>=2) f={t:'pair',w:2,ids:idsOf(0)};
+    else           f={t:'high',w:1,ids:[]};
+    if(f.w>best.weight) best={weight:f.w,type:f.t,ids:f.ids};
+  };
+  const rec=(start,acc)=>{
+    if(acc.length===w){ consider(acc.slice()); return; }
+    for(let i=start;i<poolR.length;i++) rec(i,[...acc,poolR[i]]);
+  };
+  rec(0,[]);
+
+  if(n===5&&isFlush&&isStraight) return {type:'straight_flush', scoreIds:cards.map(c=>c.id)};
+  if(isFlush && 6>best.weight)   return {type:'flush',    scoreIds:cards.map(c=>c.id)};
+  if(isStraight&&5>best.weight)  return {type:'straight', scoreIds:cards.map(c=>c.id)};
+  let ids=best.ids;
+  if(best.type==='high'){ // 散证：只计点数最高的那张（万能牌也计分，混沌+50传闻）
+    const top=[...fixed].sort((a,b)=>b.rank-a.rank)[0];
+    ids=top?[top.id,...wilds.map(c=>c.id)]:wilds.map(c=>c.id);
+  }
+  return {type:best.type, scoreIds:ids};
+}
+
+/* =========================================================
+ * 3. 计分（独立函数）
+ *    顺序[默认值]：牌型基础值 → 计分牌从左到右(牌面值→印记→附加效果)
+ *    → 手里蛰伏牌 → 知情者从上到下。得分 = 传闻 × 可信度（向下取整）
+ * ========================================================= */
+function computePlay(s,cards){
+  const ev=evaluateHand(cards);
+  const t=ev.type, lvl=s.levels[t], T=TYPES[t];
+  let chips=T.base[0]+(lvl-1)*T.up[0];
+  let mult =T.base[1]+(lvl-1)*T.up[1];
+
+  const scoringIds=new Set(ev.scoreIds);
+  if(s.informants.some(i=>i.def.id==='fushi')) cards.forEach(c=>scoringIds.add(c.id)); // 辐射：每张都计分
+
+  const destroyed=[]; // [默认值] 被摧毁的牌本局移出
+  let infoGain=0;
+  for(const c of cards){                       // 计分牌从左到右
+    if(!scoringIds.has(c.id)) continue;
+    chips+=cardBaseChips(c);
+    if(c.seal===SEAL.jieduo)    chips+=30;
+    if(c.seal===SEAL.zhongxiao) mult+=4;
+    if(c.seal===SEAL.hundun)    chips+=50;
+    if(c.seal===SEAL.xianshen){ mult*=2; if(Math.random()<0.25) destroyed.push(c.id); }
+    if(c.seal===SEAL.qiji){
+      if(Math.random()<0.20) mult+=20;
+      if(Math.random()<0.07) infoGain+=20;
+    }
+    if(c.ed===EDITIONS.kongbu)  chips+=50;
+    if(c.ed===EDITIONS.jiaohua) mult+=10;
+    if(c.ed===EDITIONS.yuyue)   mult*=1.5;
+  }
+  const playedIds=new Set(cards.map(c=>c.id));
+  for(const h of s.hand) if(h.seal===SEAL.zhihuo && !playedIds.has(h.id)) mult*=1.5; // 留在手里（未被打出）的蛰伏牌
+
+  const ctx={chips:0,mult:0,xmult:1,type:t,has:x=>hasType(t,x),
+             scoring:cards.filter(c=>scoringIds.has(c.id)),all:cards,s:s};
+  for(const inst of s.informants) if(inst.def.onScore) inst.def.onScore(ctx,inst); // 知情者从上到下
+  chips+=ctx.chips; mult=(mult+ctx.mult)*ctx.xmult;
+
+  const score=Math.floor(chips*mult);
+  return {type:t, chips, mult, score, destroyed, infoGain, level:lvl, scoringIds:[...scoringIds]};
+}
+
+/* =========================================================
+ * 4. 游戏状态与流程
+ * ========================================================= */
+let S=null;
+const $=id=>document.getElementById(id);
+
+function newGame(){
+  S={
+    phase:'play',            // play | anim | shop | over
+    round:1,
+    score:0,
+    info:15,                 // 开局 5 + 孤棘牌组额外 +10（已确认）
+    playsLeft:4, discardsLeft:4,
+    deck:shuffle(makeDeck()),
+    hand:[], discard:[],
+    informants:[], consumables:[],   // [默认值] 火漆与拉格共用 2 个消耗品栏
+    levels:Object.fromEntries(Object.keys(TYPES).map(k=>[k,1])),
+    rerollCost:4, shop:[], firstShop:true,
+    sortMode:'rank', sel:new Set(), targeting:null, lastPlay:null,
+  };
+  drawToLimit();
+  msg('孤棘牌组：开局 +10 秘密线索。达成目标分即可获胜！');
+  renderAll();
+}
+function handLimit(){ return 8 + S.informants.reduce((a,i)=>a+(i.def.handLimit||0),0); }
+function baseDiscards(){ return 4 + S.informants.reduce((a,i)=>a+(i.def.extraDiscards||0),0); }
+
+function drawToLimit(){ // [默认值] 抽牌堆用完 → 弃牌堆洗回抽牌堆
+  while(S.hand.length<handLimit()){
+    if(S.deck.length===0){
+      if(S.discard.length===0) break;
+      S.deck=shuffle(S.discard.splice(0));
+    }
+    S.hand.push(S.deck.pop());
+  }
+}
+
+async function doPlay(){
+  if(S.phase!=='play') return;
+  const sel=S.hand.filter(c=>S.sel.has(c.id));
+  if(sel.length<1||sel.length>5){ msg('出牌需选择 1–5 张'); return; }
+  const res=computePlay(S,sel);
+  S.phase='anim';
+  $('resultbox').innerHTML='';
+  await showPlayAnimation(res);
+  // 结算
+  S.score+=res.score;
+  S.info+=res.infoGain;
+  S.playsLeft--;
+  const removed=new Set([...sel.map(c=>c.id),...res.destroyed]);
+  S.hand=S.hand.filter(c=>!removed.has(c.id));
+  const destroyedSet=new Set(res.destroyed);
+  for(const c of sel) if(!destroyedSet.has(c.id)) S.discard.push(c); // 出过的牌进弃牌堆（被摧毁的除外）
+  S.sel.clear();
+  drawToLimit();
+  S.lastPlay=res;
+  S.phase='play';
+  renderAll();
+  if(S.score>=LOUNGE_I.targets[S.round-1]){ endRound(true); return; }
+  if(S.playsLeft<=0){ endRound(false); return; } // 出牌次数用完仍未达标 → 失败
+  msg(`还差 ${LOUNGE_I.targets[S.round-1]-S.score} 分`);
+}
+
+function doDiscard(){
+  if(S.phase!=='play') return;
+  const sel=S.hand.filter(c=>S.sel.has(c.id));
+  if(sel.length<1){ msg('弃牌至少选 1 张（可一次全弃）'); return; }
+  if(S.discardsLeft<=0){ msg('弃牌次数已用完'); return; }
+  const ids=new Set(sel.map(c=>c.id));
+  S.hand=S.hand.filter(c=>!ids.has(c.id));
+  S.discard.push(...sel);
+  S.discardsLeft--;
+  S.sel.clear();
+  drawToLimit();
+  renderAll();
+}
+
+function endRound(win){
+  // 回合结束钩子：白银生长、挟持印记等
+  for(const inst of S.informants) if(inst.def.endRound) inst.def.endRound(S);
+  for(const h of S.hand) if(h.seal===SEAL.jiachi) S.info+=3;
+
+  if(win){
+    const base=LOUNGE_I.winBase;                       // 包厢 I：4
+    const plays=S.playsLeft;                           // 获胜奖励 = 4 + 剩余出牌次数
+    const interest=Math.min(5,Math.floor(S.info/5));   // 利息：每 5 线索 +1，最多 +5
+    S.info+=base+plays+interest;
+    msg(`回合获胜！奖励 ${base} + 剩余出牌 ${plays} + 利息 ${interest}`);
+    if(S.round>=LOUNGE_I.rounds){ gameOver(true); return; }
+    S.phase='shop';
+    S.targeting=null; S.sel.clear();
+    $('resultbox').innerHTML='';            // 清掉上一次出牌的结算动画，避免盖住商店
+    S.rerollCost=4;                         // 每进一家新商店，刷新价格从 4 开始
+    genShop();
+    renderAll();
+  }else{
+    gameOver(false);
+  }
+}
+
+function collectAndShuffle(){ // 回合开始：手牌与弃牌堆收回牌堆并重新洗牌
+  S.deck.push(...S.hand.splice(0), ...S.discard.splice(0));
+  shuffle(S.deck);
+}
+
+function nextRound(){
+  S.round++;
+  S.score=0; S.playsLeft=4; S.discardsLeft=baseDiscards();
+  collectAndShuffle();
+  S.lastPlay=null; S.phase='play';
+  drawToLimit();
+  msg(`第 ${S.round} 回合：目标 ${LOUNGE_I.targets[S.round-1]} 分`);
+  $('resultbox').innerHTML='';
+  renderAll();
+}
+
+function gameOver(win){
+  S.phase='over';
+  renderAll();
+  $('ovtitle').textContent=win?'通关！':'本局失败';
+  $('ovtitle').style.color=win?'var(--gold)':'var(--mult)';
+  $('ovtext').textContent=win
+    ? `你赢下了包厢 I 门外人大厅的全部 ${LOUNGE_I.rounds} 个回合！剩余秘密线索：${S.info}`
+    : `第 ${S.round} 回合出牌次数用完，累计 ${S.score} / ${LOUNGE_I.targets[S.round-1]} 分。`;
+  $('overlay').style.display='flex';
+}
+
+/* =========================================================
+ * 5. 商店（桌边服务）
+ * ========================================================= */
+function genShop(){
+  // 4 个商品位：2 知情者 + 1 拉格 + 1 火漆
+  const pool=[...INFS]; const inf1=pool.splice(Math.floor(Math.random()*pool.length),1)[0];
+  const inf2=pool.splice(Math.floor(Math.random()*pool.length),1)[0];
+  const lager=LAGERS[Math.floor(Math.random()*LAGERS.length)];
+  // [已确认] 开头商店有固定商品：第一回合的商店第 1 间含固定商品「趋光」
+  const seal=(S.round===1)?SEALS.find(x=>x.id==='quguang')
+                          :SEALS[Math.floor(Math.random()*SEALS.length)];
+  S.shop=[
+    {kind:'inf',def:inf1},
+    {kind:'inf',def:inf2},
+    {kind:'lager',def:lager},
+    {kind:'seal',def:seal},
+  ];
+}
+function buyShopItem(i){
+  const it=S.shop[i]; if(!it||it.sold) return;
+  if(it.kind==='inf'){
+    if(S.informants.length>=5){ msg('知情者已达上限 5'); return; }
+    if(S.info<it.def.price){ msg('秘密线索不足'); return; }
+    S.info-=it.def.price;
+    S.informants.push({uid:uid(),def:it.def});
+  }else if(it.kind==='lager'||it.kind==='seal'){
+    if(S.consumables.length>=2){ msg('消耗品栏已满（2 格）'); return; }
+    if(S.info<it.def.price){ msg('秘密线索不足'); return; }
+    S.info-=it.def.price;
+    S.consumables.push(it.kind==='lager'?{kind:'lager',def:it.def}:{kind:'seal',def:it.def});
+  }
+  it.sold=true;
+  renderAll();
+}
+function sellInf(u){
+  const i=S.informants.findIndex(x=>x.uid===u); if(i<0) return;
+  const inst=S.informants[i];
+  S.info+=Math.max(1,Math.floor(inst.def.price/2)); // 卖价约为买入价一半
+  S.informants.splice(i,1);
+  renderAll();
+}
+function rerollShop(){
+  if(S.info<S.rerollCost){ msg('秘密线索不足'); return; }
+  S.info-=S.rerollCost;
+  S.rerollCost++;
+  genShop();
+  renderAll();
+}
+
+/* 消耗品使用 */
+function useConsumable(i){
+  const it=S.consumables[i]; if(!it) return;
+  if(it.kind==='lager'){
+    S.levels[it.def.hand]++;                 // [默认值] 使用时立即升级
+    S.consumables.splice(i,1);
+    msg(`${it.def.name}：${TYPES[it.def.hand].name} 升到 ${S.levels[it.def.hand]} 级`);
+    renderAll(); return;
+  }
+  const d=it.def;
+  if(d.need===0){ // 无需选择目标
+    if(d.instant==='info'){
+      const add=Math.min(S.info,20); S.info+=add;
+      msg(`溢流：秘密线索 +${add}`);
+    }else if(d.suit){
+      const cand=S.hand.filter(c=>c.suit!==d.suit);
+      shuffle(cand).slice(0,3).forEach(c=>c.suit=d.suit);
+      msg(`${d.name}：最多 3 张手牌变为${SUIT_BY[d.suit].name}`);
+    }else{ // 赋权 / 升格：随机 2 张
+      const cand=shuffle([...S.hand]).slice(0,2);
+      cand.forEach(c=>c.seal=d.seal);
+      msg(`${d.name}：${cand.length} 张牌获得「${SEAL[d.seal]}」`);
+    }
+    S.consumables.splice(i,1); renderAll(); return;
+  }
+  // 需要选牌
+  S.targeting={consIndex:i,def:d,need:d.need,min:d.min||d.need,chosen:[]};
+  msg(d.min&&d.min<d.need?`选择 ${d.min}–${d.need} 张手牌使用「${d.name}」`:`选择 ${d.need} 张手牌使用「${d.name}」`);
+  renderAll();
+}
+function onCardClickTarget(c){
+  const t=S.targeting;
+  if(t.chosen.includes(c.id)) t.chosen=t.chosen.filter(x=>x!==c.id);
+  else if(t.chosen.length<t.need) t.chosen.push(c.id);
+  renderHand(); renderControls();   // 实时更新高亮与「已选 x/y」
+}
+function confirmTargeting(){
+  const t=S.targeting; if(!t) return;
+  const cards=S.hand.filter(c=>t.chosen.includes(c.id));
+  if(cards.length<(t.min||1)){ msg('选牌不足'); return; }
+  const d=t.def;
+  if(d.inst==='copy'){
+    const src=cards[0]; // 允许暂时超过手牌上限
+    S.hand.push({...src,id:uid()});
+    msg(`裂变：复制了 ${rankTxt(src.rank)}`);
+  }else if(d.inst==='destroy'){
+    const ids=new Set(cards.map(c=>c.id));
+    S.hand=S.hand.filter(c=>!ids.has(c.id));
+    msg(`衰变：摧毁了 ${cards.length} 张牌（本局移出）`);
+  }else if(d.seal){
+    cards.forEach(c=>{ c.seal=d.seal; }); // 一张牌最多 1 种印记 → 覆盖
+    msg(`「${d.name}」已施加`);
+  }else if(d.ed){
+    cards.forEach(c=>{ c.ed=d.ed; });
+    msg(`「${d.name}」已施加`);
+  }
+  S.consumables.splice(t.consIndex,1);
+  S.targeting=null;
+  renderAll();
+}
+
+/* =========================================================
+ * 6. 界面渲染与动画
+ * ========================================================= */
+function msg(t){ $('msgline').textContent=t; }
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+
+async function showPlayAnimation(res){
+  const box=$('resultbox');
+  const add=(html,cls)=>{const d=document.createElement('div');d.className='rline '+(cls||'');d.innerHTML=html;box.appendChild(d);requestAnimationFrame(()=>d.classList.add('show'));return d;};
+  add(`<div class="rtype">${TYPES[res.type].name}${res.level>1?' Lv'+res.level:''}</div>`);
+  await sleep(350);
+  add(`<div class="rchips">传闻 ${res.chips}</div>`);
+  await sleep(400);
+  add(`<div class="rmult">× 可信度 ${Number(res.mult.toFixed(2))}</div>`);
+  await sleep(400);
+  const sc=add(`<div class="rscore">= ${res.score}</div>`);
+  await sleep(650);
+}
+
+function cardHtml(c){
+  const s=SUIT_BY[c.suit];
+  const badges=[];
+  if(c.seal) badges.push(`<span class="badge seal">${c.seal}</span>`);   // 存的就是中文名
+  if(c.ed)   badges.push(`<span class="badge ed">${c.ed}</span>`);
+  return `<span class="rk">${rankTxt(c.rank)}</span><span class="su" style="color:${s.color}">${s.sym}</span><span class="rk2">${rankTxt(c.rank)}</span><span class="bdges">${badges.join('')}</span>`;
+}
+function renderHand(){
+  const el=$('hand'); el.innerHTML='';
+  const sorted=[...S.hand];
+  if(S.sortMode==='rank') sorted.sort((a,b)=>b.rank-a.rank||SUITS.findIndex(x=>x.id===a.suit)-SUITS.findIndex(x=>x.id===b.suit));
+  else sorted.sort((a,b)=>SUITS.findIndex(x=>x.id===a.suit)-SUITS.findIndex(x=>x.id===b.suit)||b.rank-a.rank);
+  for(const c of sorted){
+    const d=document.createElement('div');
+    const chosen=S.targeting&&S.targeting.chosen.includes(c.id);
+    d.className='card'+(S.targeting?(chosen?' sel tgt':''):(S.sel.has(c.id)?' sel':''));
+    d.innerHTML=cardHtml(c);
+    d.title=`${SUIT_BY[c.suit].name} ${rankTxt(c.rank)}　计分时提供 ${cardBaseChips(c)+ (c.seal===SEAL.jieduo?30:0)+(c.seal===SEAL.hundun?50:0)+(c.ed===EDITIONS.kongbu?50:0)} 传闻`;
+    d.onclick=()=>{
+      if(S.phase!=='play') return;
+      if(S.targeting){ onCardClickTarget(c); return; }
+      if(S.sel.has(c.id)) S.sel.delete(c.id); else S.sel.add(c.id);
+      renderHand(); renderControls();
+    };
+    el.appendChild(d);
+  }
+}
+function renderInformants(sellMode){
+  const el=$('infordrow'); el.innerHTML='';
+  $('infcount').textContent=S.informants.length;
+  if(S.informants.length===0){ el.innerHTML='<span class="emptyhint">暂无知情者（去桌边服务购买）</span>'; }
+  let dragIdx=null;
+  S.informants.forEach((inst,i)=>{
+    const d=document.createElement('div');
+    d.className='inf'; d.draggable=true;
+    d.innerHTML=`<div class="nm">${inst.def.name}</div><div class="ds">${inst.def.desc}</div>`+(sellMode?`<button class="sell">×</button>`:'');
+    d.title=inst.def.desc;
+    d.ondragstart=()=>{dragIdx=i;};
+    d.ondragover=e=>e.preventDefault();
+    d.ondrop=e=>{
+      e.preventDefault();
+      if(dragIdx===null||dragIdx===i) return;
+      const [m]=S.informants.splice(dragIdx,1);
+      S.informants.splice(i,0,m);
+      renderAll();
+    };
+    if(sellMode){ d.querySelector('.sell').onclick=e=>{e.stopPropagation();sellInf(inst.uid);}; }
+    el.appendChild(d);
+  });
+}
+function renderConsumables(){
+  const el=$('cosrow'); el.innerHTML='';
+  $('coscount').textContent=S.consumables.length;
+  if(S.consumables.length===0) el.innerHTML='<span class="emptyhint">暂无消耗品</span>';
+  S.consumables.forEach((it,i)=>{
+    const d=document.createElement('div');
+    d.className='cons';
+    d.innerHTML=`<div class="nm">${it.def.name}</div><div class="ds">${it.def.desc}</div>`;
+    d.onclick=()=>{ if(S.phase==='play') useConsumable(i); };
+    el.appendChild(d);
+  });
+}
+function renderShop(){
+  const wrap=$('shopwrap');
+  document.body.classList.toggle('inshop', S.phase==='shop');
+  if(S.phase!=='shop'){ wrap.style.display='none'; return; }
+  wrap.style.display='flex';
+  const grid=$('shopgrid'); grid.innerHTML='';
+  const tags={inf:'知情者',lager:'拉格汽水',seal:'火漆印章'};
+  S.shop.forEach((it,i)=>{
+    const d=document.createElement('div');
+    d.className='shopitem'+(it.sold?' sold':'');
+    d.innerHTML=`<div class="tag">${tags[it.kind]}</div><div class="nm">${it.def.name}</div><div class="ds">${it.def.desc}</div><div class="pr">🔎 ${it.def.price}</div>`;
+    d.onclick=()=>buyShopItem(i);
+    grid.appendChild(d);
+  });
+  $('btnreroll').textContent=`刷新（${S.rerollCost} 线索）`;
+}
+function renderControls(){
+  const inPlay=S.phase==='play';
+  $('btnplay').disabled=!inPlay;
+  $('btndiscard').disabled=!inPlay;
+  if(S.targeting){
+    $('targethint').innerHTML=`正在使用「${S.targeting.def.name}」：已选 ${S.targeting.chosen.length}/${(S.targeting.min&&S.targeting.min<S.targeting.need)?S.targeting.min+'–'+S.targeting.need:S.targeting.need} 张　`+
+      `<button class="mid" id="btnconfirm">确认</button> <button class="mid" id="btncancel">取消</button>`;
+    $('btnconfirm').onclick=confirmTargeting;
+    $('btncancel').onclick=()=>{S.targeting=null;renderAll();};
+  }else{
+    $('targethint').textContent='';
+  }
+  const n=S.sel.size;
+  $('selinfo').textContent=n?`已选 ${n} 张`:(inPlay?'点击手牌选择（出牌 1–5 张，弃牌至少 1 张）':'');
+}
+function renderLeft(){
+  const target=LOUNGE_I.targets[S.round-1];
+  $('starget').textContent=target;
+  $('sscore').textContent=S.score;
+  $('progressbar').style.width=Math.min(100,S.score/target*100)+'%';
+  $('slast').innerHTML=S.lastPlay
+    ? `<span class="chips">${S.lastPlay.chips}</span> × <span class="mult">${Number(S.lastPlay.mult.toFixed(2))}</span> = ${S.lastPlay.score}`
+    : '—';
+  $('spp').textContent=`${S.playsLeft} / ${S.discardsLeft}`;
+  $('sinfo').textContent=S.info;
+  $('sdeck').textContent=`${S.deck.length} / ${S.discard.length}`;
+  $('hdrinfo').textContent=`包厢 I · 门外人大厅　第 ${S.round}/${LOUNGE_I.rounds} 回合　孤棘牌组`;
+}
+function renderAll(){
+  renderLeft(); renderInformants(S.phase==='shop'); renderConsumables();
+  renderHand(); renderShop(); renderControls();
+  if(S.phase!=='shop') $('shopwrap').style.display='none';
+}
+
+/* 事件绑定 */
+$('btnplay').onclick=doPlay;
+$('btndiscard').onclick=doDiscard;
+$('btnsort1').onclick=()=>{S.sortMode='rank';renderHand();};
+$('btnsort2').onclick=()=>{S.sortMode='suit';renderHand();};
+$('btnreroll').onclick=rerollShop;
+$('btnnext').onclick=nextRound;
+
+/* =========================================================
+ * 7. 自测：牌型判定与官方计分示例
+ * ========================================================= */
+function runSelfTests(){
+  const out=[];
+  const T=(name,cond)=>out.push({name,ok:!!cond});
+  const mk=(suit,rank,extra={})=>({id:uid(),suit,rank,seal:null,ed:null,...extra});
+  const freshS=()=>({hand:[],discard:[],deck:[],informants:[],levels:Object.fromEntries(Object.keys(TYPES).map(k=>[k,1])),discardsLeft:4});
+
+  // --- 牌型判定 ---
+  T('一对 K → pair', evaluateHand([mk('rose',13),mk('snow',13)]).type==='pair');
+  T('两对 → two_pair', evaluateHand([mk('rose',5),mk('snow',5),mk('feather',9),mk('crescent',9)]).type==='two_pair');
+  T('三条 → three', evaluateHand([mk('rose',7),mk('snow',7),mk('feather',7),mk('crescent',2)]).type==='three');
+  T('葫芦 → full_house', evaluateHand([mk('rose',7),mk('snow',7),mk('feather',7),mk('crescent',2),mk('rose',2)]).type==='full_house');
+  T('四条 → four', evaluateHand([mk('rose',7),mk('snow',7),mk('feather',7),mk('crescent',7),mk('rose',2)]).type==='four');
+  T('同花 → flush', evaluateHand([mk('rose',2),mk('rose',5),mk('rose',7),mk('rose',9),mk('rose',13)]).type==='flush');
+  T('顺子 23456 → straight', evaluateHand([mk('rose',2),mk('snow',3),mk('feather',4),mk('crescent',5),mk('rose',6)]).type==='straight');
+  T('顺子 10JQKA → straight', evaluateHand([mk('rose',10),mk('snow',11),mk('feather',12),mk('crescent',13),mk('rose',14)]).type==='straight');
+  T('A2345 不是顺子', evaluateHand([mk('rose',14),mk('snow',2),mk('feather',3),mk('crescent',4),mk('rose',5)]).type!=='straight');
+  T('同花顺 → straight_flush', evaluateHand([mk('rose',10),mk('rose',11),mk('rose',12),mk('rose',13),mk('rose',14)]).type==='straight_flush');
+  T('散证 → high', evaluateHand([mk('rose',2),mk('snow',5),mk('feather',9),mk('crescent',11),mk('rose',13)]).type==='high');
+  T('混沌牌万能成同花顺', evaluateHand([mk('rose',10),mk('rose',11),mk('rose',12),mk('rose',13),mk('rose',14,{seal:'hundun'})]).type==='straight_flush');
+
+  // --- 官方计分示例 ---
+  let s=freshS();
+  let r=computePlay(s,[mk('rose',13),mk('snow',13)]);
+  T('一对 K = 50×2 = 100', r.score===100);
+
+  s=freshS(); s.informants=[{uid:uid(),def:INF_BY['luansheng']}]; // 孪生之冠
+  r=computePlay(s,[mk('rose',13),mk('snow',13)]);
+  T('一对 K + 孪生之冠 = 200', r.score===200);
+
+  s=freshS(); s.informants=[{uid:uid(),def:INF_BY['shuangzi']}]; // 双子之冠
+  r=computePlay(s,[mk('rose',13),mk('snow',13)]);
+  T('一对 K + 双子之冠 = 500', r.score===500);
+
+  // 拉格升级后的一对 K：2 级基础 45 传闻 / 4 可信度 → (45+20)×4 = 260
+  s=freshS(); s.levels.pair=2;
+  r=computePlay(s,[mk('rose',13),mk('snow',13)]);
+  T('2级一对 K = (45+20)×4 = 260', r.score===260);
+
+
+  // --- 修复项回归自测 ---
+  T('葫芦不包含三方', !hasType('full_house','three'));
+  T('三方包含成对', hasType('three','pair'));
+  T('四家族包含三方', hasType('four','three'));
+  {
+    const s=freshS(); s.informants=[{uid:uid(),def:INF_BY['sanwei']}];
+    T('三位之冠对葫芦不生效', computePlay(s,[mk('rose',7),mk('snow',7),mk('feather',7),mk('crescent',2),mk('rose',2)]).chips===85);
+    const s2=freshS(); s2.informants=[{uid:uid(),def:INF_BY['shuangzi']}];
+    T('双子之冠对三条生效', computePlay(s2,[mk('rose',7),mk('snow',7),mk('feather',7)]).mult===11);
+  }
+  {
+    const z=mk('rose',3,{seal:SEAL.zhihuo}), k1=mk('rose',13), k2=mk('snow',13);
+    let s=freshS(); s.hand=[z,k1,k2];
+    T('蛰伏留在手里 ×1.5', computePlay(s,[k1,k2]).mult===3);
+    T('蛰伏被打出时不生效', computePlay(s,[z,k1]).mult===1);
+  }
+  {
+    const inst={uid:uid(),def:INF_BY['shuangshe'],grow:0};
+    const s=freshS(); s.informants=[inst];
+    const a=computePlay(s,[mk('rose',13),mk('snow',13)]).mult;
+    const b=computePlay(s,[mk('rose',13),mk('snow',13)]).mult;
+    const c=computePlay(s,[mk('rose',3),mk('snow',9)]).mult;
+    const d2=computePlay(s,[mk('rose',13),mk('snow',13)]).mult;
+    T('双射之冠累积成长：一对 10→18，散证保持 +16，再一对 →26', a===10&&b===18&&c===17&&d2===26);
+  }
+  {
+    const d=document.createElement('div');
+    d.innerHTML=cardHtml(mk('rose',5,{seal:SEAL.hundun,ed:EDITIONS.yuyue}))+cardHtml(mk('rose',6,{seal:SEAL.xingshi,ed:EDITIONS.kongbu}));
+    const txt=[...d.querySelectorAll('.badge')].map(b=>b.textContent).join(',');
+    T('印记/附加效果角标显示中文', txt==='混沌,愉悦,形变,恐惧' && !d.innerHTML.includes('undefined'));
+  }
+  T('页面含 viewport meta', !!document.querySelector('meta[name=viewport]'));
+
+  const html=out.map(x=>`${x.ok?'<b class="ok">✓</b>':'<b class="bad">✗</b>'} ${x.name}`).join('　');
+  $('selftest').innerHTML='<b>自测：</b>'+html;
+  console.log('红藤秘弈自测：');
+  out.forEach(x=>console.log((x.ok?'PASS':'FAIL')+' '+x.name));
+}
+
+$('selftestbtn').onclick=()=>{
+  const open=$('selftest').classList.toggle('open');
+  $('selftestbtn').textContent=open?'自测 ▾':'自测 ▸';
+};
+
+/* 启动 */
+newGame();
+runSelfTests();
+</script>
+</body>
+</html>
